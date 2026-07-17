@@ -1,0 +1,256 @@
+"""
+Random Forest model for predicting sargassum-to-energy Net Energy Yield
+over time, built by combining:
+
+  1. A measured/observed biomass abundance time series (your NW_GoM data)
+  2. Literature-derived energy-yield equations:
+
+       Net Energy Yield_AD  = CV_methane * SMY * DMY * (1 - AC)
+       Net Energy Yield_Comb = CV_biomass * DMY * (1 - AC) - EE_water * FMY * MC
+
+This script does NOT treat those equations as the "black box" the RF learns.
+Instead, it uses them to DERIVE a physically-grounded target variable
+(Net Energy Yield per month) from your biomass series, then trains a Random
+Forest to predict that derived target from time/seasonal/biomass features.
+This is the correct division of labor: physics/chemistry equations compute
+the target, ML models the pattern in time you can't write an equation for
+(seasonality, bloom dynamics, lagged effects).
+
+===========================================================================
+IMPORTANT — READ BEFORE TRUSTING THE OUTPUT
+===========================================================================
+Several inputs below are PLACEHOLDER CONSTANTS pulled from general/literature
+values, not measured from your actual sargassum samples:
+
+  - BIOMASS_TO_MASS_FACTOR: your biomass column is a dimensionless
+    remote-sensing abundance INDEX, not a mass (kg or tonnes). There is no
+    universal conversion between this index and physical dry/fresh matter
+    yield (DMY/FMY) without a calibration study (e.g. matching index values
+    to field-measured biomass in kg/m^2 or tonnes for the same date/region).
+    The value below is a stand-in so the pipeline runs — replace it with a
+    real calibration factor before trusting any absolute energy numbers.
+  - AC (ash content), MC (moisture content), SMY (substrate-specific
+    methane yield): held constant over time here. In reality these vary
+    seasonally and by digestion duration/pretreatment (see prior discussion).
+    If you obtain time-varying or literature-range values, replace the
+    constants with per-row values instead.
+
+The RF model's *relative* patterns (seasonality, which months matter, trend
+detection) are meaningful even with placeholder constants, because scaling
+DMY by a constant doesn't change the shape of the time series. The
+*absolute* MJ numbers should not be treated as accurate until you replace
+the placeholders with calibrated values.
+===========================================================================
+"""
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.model_selection import GridSearchCV, TimeSeriesSplit
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.inspection import permutation_importance
+import joblib
+
+# ============================================================
+# 1. CONFIG
+# ============================================================
+DATA_PATH = "nw_gom_biomass.csv"
+DATE_COL = "Time"
+BIOMASS_COL = "NW_GoM_biomass"
+
+PATHWAY = "AD"   # "AD" (anaerobic digestion) or "Combustion"
+
+# --- Physical/chemical constants (edit as you get real values) ---
+CV_METHANE = 35.883      # MJ/m^3 — calorific value of methane (fixed physical constant)
+CV_BIOMASS = 18.0        # MJ/kg  — calorific value of dry biomass (literature value, terrestrial biomass proxy)
+EE_WATER = 2.443         # MJ/kg  — evaporation enthalpy of water (fixed physical constant)
+
+AC = 0.30                # ash content fraction — PLACEHOLDER. Sargassum often has HIGH ash
+                          # content (sometimes >20-30% due to seawater minerals) vs terrestrial
+                          # biomass (~2-5%). Replace with a measured/literature value for your feedstock.
+MC = 0.85                 # moisture content fraction — PLACEHOLDER. Fresh sargassum is very wet
+                          # (commonly 80-90%+ water). Replace with measured value.
+SMY = 100.0               # substrate-specific methane yield, L CH4/kg VS — PLACEHOLDER.
+                          # Published values for Sargassum spp. mono-digestion range roughly
+                          # ~100-615 L CH4/kg VS depending on pretreatment/co-digestion (see refs
+                          # discussed earlier). Pick a value matching your intended process, or
+                          # better: model this as a function of retention time if you have that data.
+
+# --- Biomass index -> physical mass conversion (PLACEHOLDER, see warning above) ---
+BIOMASS_TO_MASS_FACTOR = 1000.0   # converts abundance index units -> kg dry matter (illustrative only)
+
+TEST_SIZE = 0.2
+RANDOM_STATE = 42
+
+# ============================================================
+# 2. LOAD BIOMASS TIME SERIES
+# ============================================================
+df = pd.read_csv(DATA_PATH)
+df[DATE_COL] = pd.to_datetime(df[DATE_COL], format="%m-%Y")
+df = df.sort_values(DATE_COL).reset_index(drop=True)
+df = df.rename(columns={BIOMASS_COL: "biomass_index"})
+
+# ============================================================
+# 3. DERIVE PHYSICAL YIELD QUANTITIES FROM THE BIOMASS INDEX
+# ============================================================
+# DMY (dry matter yield) and FMY (fresh matter yield) per month, derived from
+# the abundance index via the placeholder conversion factor above.
+df["DMY_kg"] = df["biomass_index"] * BIOMASS_TO_MASS_FACTOR
+df["FMY_kg"] = df["DMY_kg"] / (1 - MC)   # back out fresh mass from dry mass and moisture content
+
+# ============================================================
+# 4. APPLY THE ENERGY-YIELD EQUATIONS TO GET THE TARGET VARIABLE
+# ============================================================
+if PATHWAY == "AD":
+    # Net Energy Yield_AD = CV_methane * SMY * DMY * (1 - AC)
+    # SMY here is in L CH4/kg VS; convert to m^3/kg for units to work with CV_methane in MJ/m^3
+    df["net_energy_yield_MJ"] = (
+        CV_METHANE * (SMY / 1000.0) * df["DMY_kg"] * (1 - AC)
+    )
+elif PATHWAY == "Combustion":
+    # Net Energy Yield_Comb = CV_biomass * DMY * (1 - AC) - EE_water * FMY * MC
+    df["net_energy_yield_MJ"] = (
+        CV_BIOMASS * df["DMY_kg"] * (1 - AC) - EE_WATER * df["FMY_kg"] * MC
+    )
+else:
+    raise ValueError("PATHWAY must be 'AD' or 'Combustion'")
+
+TARGET_COL = "net_energy_yield_MJ"
+
+# ============================================================
+# 5. TIME-SERIES FEATURE ENGINEERING
+# ============================================================
+df["month"] = df[DATE_COL].dt.month
+df["year"] = df[DATE_COL].dt.year
+df["day_of_year"] = df[DATE_COL].dt.dayofyear
+
+# Cyclical encoding so the RF sees December and January as close together
+df["month_sin"] = np.sin(2 * np.pi * df["month"] / 12)
+df["month_cos"] = np.cos(2 * np.pi * df["month"] / 12)
+
+# Lag features: past biomass/energy values often predict near-future values
+# in bloom dynamics (autocorrelation from one month to the next).
+for lag in [1, 2, 3, 12]:
+    df[f"biomass_lag_{lag}"] = df["biomass_index"].shift(lag)
+    df[f"energy_lag_{lag}"] = df[TARGET_COL].shift(lag)
+
+# Rolling statistics capture recent trend/momentum in the bloom
+df["biomass_roll_mean_3"] = df["biomass_index"].rolling(3).mean()
+df["biomass_roll_std_3"] = df["biomass_index"].rolling(3).std()
+
+# Drop rows with NaNs created by lag/rolling windows (start of series)
+df_model = df.dropna().reset_index(drop=True)
+
+FEATURE_COLS = [
+    "month_sin", "month_cos", "year", "day_of_year",
+    "biomass_index",
+    "biomass_lag_1", "biomass_lag_2", "biomass_lag_3", "biomass_lag_12",
+    "energy_lag_1", "energy_lag_2", "energy_lag_3", "energy_lag_12",
+    "biomass_roll_mean_3", "biomass_roll_std_3",
+]
+
+X = df_model[FEATURE_COLS]
+y = df_model[TARGET_COL]
+
+# ============================================================
+# 6. TIME-ORDERED TRAIN/TEST SPLIT
+# ============================================================
+split_idx = int(len(df_model) * (1 - TEST_SIZE))
+X_train, X_test = X.iloc[:split_idx], X.iloc[split_idx:]
+y_train, y_test = y.iloc[:split_idx], y.iloc[split_idx:]
+dates_test = df_model[DATE_COL].iloc[split_idx:]
+
+# ============================================================
+# 7. HYPERPARAMETER TUNING (time-series cross-validation)
+# ============================================================
+param_grid = {
+    "n_estimators": [200, 400],
+    "max_depth": [None, 8, 15],
+    "min_samples_split": [2, 5, 10],
+    "min_samples_leaf": [1, 2, 4],
+    "max_features": ["sqrt", 0.5, 1.0],
+}
+
+base_model = RandomForestRegressor(random_state=RANDOM_STATE, n_jobs=-1)
+tscv = TimeSeriesSplit(n_splits=5)
+
+search = GridSearchCV(
+    base_model, param_grid, cv=tscv,
+    scoring="neg_mean_absolute_error", n_jobs=-1, verbose=1,
+)
+search.fit(X_train, y_train)
+model = search.best_estimator_
+print("Best params:", search.best_params_)
+
+# ============================================================
+# 8. EVALUATE
+# ============================================================
+y_pred = model.predict(X_test)
+mae = mean_absolute_error(y_test, y_pred)
+rmse = np.sqrt(mean_squared_error(y_test, y_pred))
+r2 = r2_score(y_test, y_pred)
+
+print(f"\nPathway: {PATHWAY}")
+print(f"Test set performance:")
+print(f"  MAE:  {mae:.4f} MJ")
+print(f"  RMSE: {rmse:.4f} MJ")
+print(f"  R^2:  {r2:.4f}")
+
+# ============================================================
+# 9. FEATURE IMPORTANCE
+# ============================================================
+perm = permutation_importance(
+    model, X_test, y_test, n_repeats=20, random_state=RANDOM_STATE, n_jobs=-1
+)
+importance_df = pd.DataFrame({
+    "feature": FEATURE_COLS,
+    "importance_mean": perm.importances_mean,
+    "importance_std": perm.importances_std,
+}).sort_values("importance_mean", ascending=False)
+print("\nFeature importance (permutation):")
+print(importance_df.to_string(index=False))
+
+fig, ax = plt.subplots(figsize=(8, 6))
+ax.barh(importance_df["feature"], importance_df["importance_mean"],
+        xerr=importance_df["importance_std"])
+ax.set_xlabel("Decrease in model score when shuffled")
+ax.set_title(f"Feature Importance — Sargassum Net Energy Yield ({PATHWAY})")
+ax.invert_yaxis()
+plt.tight_layout()
+plt.savefig("feature_importance.png", dpi=150)
+plt.close()
+
+# ============================================================
+# 10. PREDICTED VS ACTUAL OVER TIME
+# ============================================================
+fig, ax = plt.subplots(figsize=(11, 5))
+ax.plot(dates_test, y_test.values, label="Derived actual (from equation)", marker="o")
+ax.plot(dates_test, y_pred, label="RF predicted", marker="x")
+ax.set_xlabel("Date")
+ax.set_ylabel("Net Energy Yield (MJ)")
+ax.set_title(f"Predicted vs Actual Net Energy Yield Over Time ({PATHWAY} pathway)")
+ax.legend()
+plt.xticks(rotation=45)
+plt.tight_layout()
+plt.savefig("prediction_over_time.png", dpi=150)
+plt.close()
+
+# Full-series plot (train + test) for context
+fig, ax = plt.subplots(figsize=(12, 5))
+ax.plot(df_model[DATE_COL], df_model[TARGET_COL], label="Derived Net Energy Yield (full series)")
+ax.axvline(dates_test.iloc[0], color="gray", linestyle="--", label="Train/test split")
+ax.set_xlabel("Date")
+ax.set_ylabel("Net Energy Yield (MJ)")
+ax.set_title(f"Full Net Energy Yield Time Series ({PATHWAY} pathway)")
+ax.legend()
+plt.tight_layout()
+plt.savefig("full_series.png", dpi=150)
+plt.close()
+
+# ============================================================
+# 11. SAVE MODEL + DERIVED DATASET
+# ============================================================
+joblib.dump(model, "sargassum_energy_rf_model.joblib")
+df_model.to_csv("sargassum_energy_derived_dataset.csv", index=False)
+print("\nSaved: sargassum_energy_rf_model.joblib, sargassum_energy_derived_dataset.csv")
